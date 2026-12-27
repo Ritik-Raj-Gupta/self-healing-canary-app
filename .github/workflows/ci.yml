@@ -1,0 +1,112 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/ritik-raj-gupta/self-healing-canary-app
+  GITOPS_REPO: Ritik-Raj-Gupta/self-healing-canary-gitops
+  # Folder in the GitOps repo whose kustomization.yaml pins the app image.
+  GITOPS_PATH: ${{ vars.GITOPS_PATH || 'apps/canary-app' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test -race -cover ./...
+      - uses: golangci/golangci-lint-action@v8
+        with:
+          version: v2.14
+
+  image:
+    needs: test
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      tag: ${{ steps.vars.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: vars
+        run: echo "tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=sha,prefix=sha-,format=short
+            type=semver,pattern={{version}}
+            type=raw,value=latest,enable={{is_default_branch}}
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: VERSION=${{ steps.vars.outputs.tag }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # Bumps the image tag in the GitOps repo so Argo CD rolls out the canary.
+  # Needs a GITOPS_TOKEN secret with write access to the GitOps repo;
+  # without it this job does nothing.
+  update-gitops:
+    needs: image
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    env:
+      GITOPS_TOKEN: ${{ secrets.GITOPS_TOKEN }}
+      TAG: ${{ needs.image.outputs.tag }}
+    steps:
+      - id: check
+        run: |
+          if [ -z "$GITOPS_TOKEN" ]; then
+            echo "::notice::GITOPS_TOKEN is not set; skipping the GitOps update."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.check.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.GITOPS_REPO }}
+          token: ${{ env.GITOPS_TOKEN }}
+          path: gitops
+      - if: steps.check.outputs.enabled == 'true'
+        working-directory: gitops
+        run: |
+          file="$GITOPS_PATH/kustomization.yaml"
+          if [ ! -f "$file" ]; then
+            echo "::warning::$file not found in $GITOPS_REPO; skipping the GitOps update."
+            exit 0
+          fi
+          yq -i '(.images[] | select(.name == env(IMAGE)) | .newTag) = env(TAG)' "$file"
+          if git diff --quiet; then
+            echo "::warning::No images entry named $IMAGE in $file; nothing to update."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898333+github-actions[bot]@users.noreply.github.com"
+          git commit -am "chore(canary-app): deploy $TAG" -m "From ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA}"
+          git push
