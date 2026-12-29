@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -22,14 +23,25 @@ var version = "dev"
 
 func main() {
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	if err := run(log); err != nil {
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		// After the first signal, restore default handling so a second one
+		// kills the process without waiting for the drain.
+		<-ctx.Done()
+		stop()
+	}()
+
+	if err := run(ctx, log, os.LookupEnv, nil); err != nil {
 		log.Error("server exited", "error", err)
 		os.Exit(1)
 	}
 }
 
-func run(log *slog.Logger) error {
-	cfg, err := config.Load(os.LookupEnv, version)
+// run serves until ctx is cancelled, then drains and shuts down. onListen, if
+// not nil, is called with the bound address once the server is listening.
+func run(ctx context.Context, log *slog.Logger, lookup func(string) (string, bool), onListen func(net.Addr)) error {
+	cfg, err := config.Load(lookup, version)
 	if err != nil {
 		return fmt.Errorf("config: %w", err)
 	}
@@ -49,8 +61,12 @@ func run(log *slog.Logger) error {
 		Logger:     log,
 	})
 
+	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", cfg.Port))
+	if err != nil {
+		return fmt.Errorf("listen: %w", err)
+	}
+
 	httpServer := &http.Server{
-		Addr:              fmt.Sprintf(":%d", cfg.Port),
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
@@ -58,27 +74,26 @@ func run(log *slog.Logger) error {
 		IdleTimeout:       60 * time.Second,
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
 	errCh := make(chan error, 1)
 	go func() {
 		log.Info("server starting",
-			"addr", httpServer.Addr,
+			"addr", ln.Addr().String(),
 			"version", cfg.Version,
 			"error_rate", cfg.ErrorRate,
 			"latency_ms", cfg.Latency.Milliseconds(),
 			"admin_enabled", cfg.AdminToken != "",
 		)
-		errCh <- httpServer.ListenAndServe()
+		errCh <- httpServer.Serve(ln)
 	}()
+	if onListen != nil {
+		onListen(ln.Addr())
+	}
 
 	select {
 	case err := <-errCh:
 		return err
 	case <-ctx.Done():
 	}
-	stop()
 
 	// Fail readiness first so Kubernetes removes the pod from its endpoints,
 	// then wait for that to propagate before refusing new connections.

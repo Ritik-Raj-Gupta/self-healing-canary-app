@@ -53,7 +53,7 @@ func Load(lookup func(string) (string, bool), buildVersion string) (Config, erro
 	}
 	if v, ok := lookup("ERROR_RATE"); ok && v != "" {
 		r, err := strconv.ParseFloat(v, 64)
-		if err != nil || r < 0 || r > 1 {
+		if err != nil || !(r >= 0 && r <= 1) { // also rejects NaN
 			return cfg, fmt.Errorf("ERROR_RATE: must be a number between 0 and 1, got %q", v)
 		}
 		cfg.ErrorRate = r

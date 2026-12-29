@@ -19,7 +19,7 @@ type Settings struct {
 
 // Validate reports whether s holds usable values.
 func (s Settings) Validate() error {
-	if s.ErrorRate < 0 || s.ErrorRate > 1 {
+	if !(s.ErrorRate >= 0 && s.ErrorRate <= 1) { // also rejects NaN
 		return errors.New("error_rate must be between 0 and 1")
 	}
 	if s.LatencyMS < 0 || s.LatencyMS > 60_000 {

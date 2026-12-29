@@ -1,6 +1,8 @@
 package chaos
 
 import (
+	"math"
+	"sync"
 	"testing"
 	"time"
 )
@@ -14,6 +16,7 @@ func TestValidate(t *testing.T) {
 		{Settings{ErrorRate: 1, LatencyMS: 60_000}, true},
 		{Settings{ErrorRate: -0.1}, false},
 		{Settings{ErrorRate: 1.1}, false},
+		{Settings{ErrorRate: math.NaN()}, false},
 		{Settings{LatencyMS: -1}, false},
 		{Settings{LatencyMS: 60_001}, false},
 	} {
@@ -58,5 +61,41 @@ func TestLatencyAndSet(t *testing.T) {
 	}
 	if got := inj.Latency(); got != 150*time.Millisecond {
 		t.Errorf("invalid Set changed latency to %v", got)
+	}
+}
+
+func TestConcurrentUse(t *testing.T) {
+	inj, _ := New(Settings{})
+	var wg sync.WaitGroup
+	for w := range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range 500 {
+				if w%2 == 0 {
+					_ = inj.Set(Settings{ErrorRate: float64(i%10) / 10, LatencyMS: int64(i)})
+				} else {
+					_ = inj.ShouldFail()
+					_ = inj.Latency()
+					if s := inj.Settings(); s.Validate() != nil {
+						t.Errorf("read invalid settings %+v", s)
+					}
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestRealRandomnessRespectsBounds(t *testing.T) {
+	always, _ := New(Settings{ErrorRate: 1})
+	never, _ := New(Settings{ErrorRate: 0})
+	for range 1000 {
+		if !always.ShouldFail() {
+			t.Fatal("error_rate 1 let a request through")
+		}
+		if never.ShouldFail() {
+			t.Fatal("error_rate 0 failed a request")
+		}
 	}
 }

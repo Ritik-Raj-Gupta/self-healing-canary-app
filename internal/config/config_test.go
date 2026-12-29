@@ -53,3 +53,54 @@ func TestInvalid(t *testing.T) {
 		}
 	}
 }
+
+func TestPortBounds(t *testing.T) {
+	for _, v := range []string{"0", "-1", "65536", "8080x"} {
+		if _, err := Load(env(map[string]string{"PORT": v}), "v1"); err == nil {
+			t.Errorf("PORT=%q accepted", v)
+		}
+	}
+	for _, v := range []string{"1", "65535"} {
+		if _, err := Load(env(map[string]string{"PORT": v}), "v1"); err != nil {
+			t.Errorf("PORT=%q rejected: %v", v, err)
+		}
+	}
+}
+
+func TestErrorRateBounds(t *testing.T) {
+	for _, v := range []string{"0", "1", "0.05"} {
+		if _, err := Load(env(map[string]string{"ERROR_RATE": v}), "v1"); err != nil {
+			t.Errorf("ERROR_RATE=%q rejected: %v", v, err)
+		}
+	}
+	for _, v := range []string{"-0.01", "1.01", "50%", "NaN"} {
+		if _, err := Load(env(map[string]string{"ERROR_RATE": v}), "v1"); err == nil {
+			t.Errorf("ERROR_RATE=%q accepted", v)
+		}
+	}
+}
+
+func TestEmptyValuesKeepDefaults(t *testing.T) {
+	cfg, err := Load(env(map[string]string{
+		"PORT": "", "APP_VERSION": "", "ERROR_RATE": "", "LATENCY_MS": "",
+		"SHUTDOWN_DELAY": "", "SHUTDOWN_TIMEOUT": "",
+	}), "v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Port != 8080 || cfg.Version != "v1" || cfg.ShutdownDelay != 5*time.Second {
+		t.Errorf("empty values changed defaults: %+v", cfg)
+	}
+}
+
+func TestNilLookupReadsProcessEnv(t *testing.T) {
+	t.Setenv("PORT", "9191")
+	t.Setenv("APP_VERSION", "from-env")
+	cfg, err := Load(nil, "v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Port != 9191 || cfg.Version != "from-env" {
+		t.Errorf("nil lookup did not read the environment: %+v", cfg)
+	}
+}
